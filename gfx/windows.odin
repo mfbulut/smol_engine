@@ -29,7 +29,7 @@ window: struct {
 	key_state:       [256]bit_set[Key_State],
 }
 
-frame_time      :: proc()         -> f32  { return window.frame_time }
+frame_time      :: proc()         -> f32  { return min(window.frame_time, 0.05) }
 mouse_delta     :: proc()         -> Vec2 { return window.mouse_delta }
 mouse_scroll    :: proc()         -> Vec2 { return window.mouse_scroll }
 key_is_down     :: proc(key: Key) -> bool { return .Held     in window.key_state[key] }
@@ -42,24 +42,21 @@ init :: proc(title: cstring16) {
 		lpfnWndProc   = window_proc,
 		hInstance     = hinstance,
 		hCursor       = windows.LoadCursorA(nil, windows.IDC_ARROW),
-		hIcon         = windows.LoadIconW(hinstance, cast(windows.LPCWSTR)windows.MAKEINTRESOURCEW(1)),
-		lpszClassName = "gfx_renderer",
+		lpszClassName = "gfx_1337",
 	})
 
-	window.hwnd = windows.CreateWindowExW(0, "gfx_renderer", title, windows.WS_OVERLAPPEDWINDOW | windows.WS_VISIBLE, windows.CW_USEDEFAULT, windows.CW_USEDEFAULT, windows.CW_USEDEFAULT, windows.CW_USEDEFAULT, nil, nil, hinstance, nil)
-	windows.RegisterRawInputDevices(&{
-		hwndTarget  = window.hwnd,
-		usUsagePage = 0x01,
-		usUsage     = 0x02,
-	}, 1, size_of(windows.RAWINPUTDEVICE))
-
-	audio_init()
+	window.hwnd = windows.CreateWindowExW(0, "gfx_1337", title, windows.WS_OVERLAPPEDWINDOW | windows.WS_VISIBLE, windows.CW_USEDEFAULT, windows.CW_USEDEFAULT, windows.CW_USEDEFAULT, windows.CW_USEDEFAULT, nil, nil, hinstance, nil)
+	windows.RegisterRawInputDevices(&{1, 2, 0, window.hwnd}, 1, size_of(windows.RAWINPUTDEVICE))
 	dx_init()
-	window.prev_time = time.tick_now()
+	// audio_init()
 }
 
 poll :: proc() {
-	audio_update()
+	if dx.frame_waitable != nil {
+		windows.WaitForSingleObjectEx(dx.frame_waitable, 1000, true)
+	}
+	
+	// audio_update()
 	for &state in window.key_state do state -= {.Pressed, .Released}
 	window.mouse_delta  = {}
 	window.mouse_scroll = {}
@@ -119,6 +116,8 @@ window_proc :: proc "system" (hwnd: windows.HWND, msg: windows.UINT, wparam: win
 		for k in Key do button_update(k, false)
 		set_mouse_locked(false)
 		windows.ReleaseCapture()
+	case windows.WM_KEYDOWN, windows.WM_KEYUP:
+		button_update(cast(Key)wparam, (lparam & (1 << 31)) == 0)
 	case windows.WM_LBUTTONDOWN:
 		button_update(.Mouse_Left, true)
 		windows.SetCapture(hwnd)
@@ -139,6 +138,10 @@ window_proc :: proc "system" (hwnd: windows.HWND, msg: windows.UINT, wparam: win
 		windows.ReleaseCapture()
 	case windows.WM_MOUSEMOVE:
 		window.mouse_pos = {f32(windows.GET_X_LPARAM(lparam)), f32(windows.GET_Y_LPARAM(lparam))}
+	case windows.WM_MOUSEHWHEEL:
+		window.mouse_scroll.x += f32(windows.GET_WHEEL_DELTA_WPARAM(wparam)) / windows.WHEEL_DELTA
+	case windows.WM_MOUSEWHEEL:
+		window.mouse_scroll.y += f32(windows.GET_WHEEL_DELTA_WPARAM(wparam)) / windows.WHEEL_DELTA
 	case windows.WM_INPUT:
 		raw: windows.RAWINPUT
 		size := u32(size_of(raw))
@@ -148,12 +151,6 @@ window_proc :: proc "system" (hwnd: windows.HWND, msg: windows.UINT, wparam: win
 				window.mouse_delta.y += f32(raw.data.mouse.lLastY)
 			}
 		}
-	case windows.WM_MOUSEHWHEEL:
-		window.mouse_scroll.x += f32(windows.GET_WHEEL_DELTA_WPARAM(wparam)) / windows.WHEEL_DELTA
-	case windows.WM_MOUSEWHEEL:
-		window.mouse_scroll.y += f32(windows.GET_WHEEL_DELTA_WPARAM(wparam)) / windows.WHEEL_DELTA
-	case windows.WM_SYSKEYDOWN, windows.WM_SYSKEYUP, windows.WM_KEYDOWN, windows.WM_KEYUP:
-		button_update(cast(Key)wparam, (lparam & (1 << 31)) == 0)
 	}
 	return windows.DefWindowProcW(hwnd, msg, wparam, lparam)
 }

@@ -12,7 +12,7 @@ Vec4 :: [4]f32
 Mat4 :: matrix[4, 4]f32
 
 SHADOW_RES         :: 4096
-SHADOW_HALF_EXTENT :: f32(4096) * 2
+SHADOW_HALF_EXTENT :: f32(4096) * 4
 
 Texture :: struct {
 	view: ^d3d11.IShaderResourceView,
@@ -22,6 +22,9 @@ Mesh :: struct {
 	vertex_buffer: ^d3d11.IBuffer,
 	index_buffer:  ^d3d11.IBuffer,
 	index_count:   u32,
+	color:         Vec4,
+	texture:       Texture,
+	unlit:         bool,
 }
 
 Vertex :: struct {
@@ -30,16 +33,11 @@ Vertex :: struct {
 	uv:     Vec2,
 }
 
-Material :: struct {
-	color:   Vec4,
-	texture: Texture,
-	unlit:   bool,
-}
-
 Constants :: struct {
 	view_proj:    Mat4,
 	shadow_vp:    Mat4,
 	color:        Vec4,
+	eye_pos:      Vec4,
 	shadow_texel: f32,
 	unlit:        u32,
 	_pad:         [2]f32,
@@ -50,12 +48,14 @@ dx: struct {
 	ctx:                ^d3d11.IDeviceContext,
 
 	swapchain:          ^dxgi.ISwapChain,
+	frame_waitable:     dxgi.HANDLE,
 	backbuffer:         ^d3d11.ITexture2D,
 	msaa_color_texture: ^d3d11.ITexture2D,
 	msaa_render_target: ^d3d11.IRenderTargetView,
 	depth_texture:      ^d3d11.ITexture2D,
 	depth_stencil:      ^d3d11.IDepthStencilView,
 
+	shadow_texture:     ^d3d11.ITexture2D,
 	shadow_dsv:         ^d3d11.IDepthStencilView,
 	shadow_srv:         ^d3d11.IShaderResourceView,
 	shadow_sampler:     ^d3d11.ISamplerState,
@@ -66,6 +66,7 @@ dx: struct {
 	pixel_shader:       ^d3d11.IPixelShader,
 	sampler_state:      ^d3d11.ISamplerState,
 	rasterizer_state:   ^d3d11.IRasterizerState,
+	blend_state:        ^d3d11.IBlendState,
 	constant_buffer:    ^d3d11.IBuffer,
 
 	immediate_mesh:     Mesh,
@@ -83,6 +84,7 @@ dx_init :: proc() {
 		Windowed     = true,
 		OutputWindow = window.hwnd,
 		SwapEffect   = .FLIP_DISCARD,
+		Flags        = {.FRAME_LATENCY_WAITABLE_OBJECT},
 	}
 
 	d3d11.CreateDeviceAndSwapChain(
@@ -90,12 +92,19 @@ dx_init :: proc() {
 		&swap_chain_desc, &dx.swapchain, &dx.device, nil, &dx.ctx,
 	)
 
+	sc2: ^dxgi.ISwapChain2
+	if dx.swapchain->QueryInterface(dxgi.ISwapChain2_UUID, cast(^rawptr)&sc2) >= 0 {
+		sc2->SetMaximumFrameLatency(1)
+		dx.frame_waitable = sc2->GetFrameLatencyWaitableObject()
+		sc2->Release()
+	}
+
 	shader_source := #load("shader.hlsl")
 	vs_blob, ps_blob, err: ^d3d11.IBlob
 	flags := cast(u32)d3d_compiler.D3DCOMPILE_OPTIMIZATION_LEVEL3
 	d3d_compiler.Compile(raw_data(shader_source), len(shader_source), "shader.hlsl", nil, nil, "vs_main", "vs_5_0", flags, 0, &vs_blob, &err)
-	d3d_compiler.Compile(raw_data(shader_source), len(shader_source), "shader.hlsl", nil, nil, "ps_main", "ps_5_0", flags, 0, &ps_blob, &err)
 	if err != nil do panic(string(cstring(err->GetBufferPointer())))
+	d3d_compiler.Compile(raw_data(shader_source), len(shader_source), "shader.hlsl", nil, nil, "ps_main", "ps_5_0", flags, 0, &ps_blob, &err)
 	if err != nil do panic(string(cstring(err->GetBufferPointer())))
 	dx.device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nil, &dx.vertex_shader)
 	dx.device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nil, &dx.pixel_shader)
@@ -135,7 +144,21 @@ dx_init :: proc() {
 		DepthClipEnable       = true,
 	}, &dx.shadow_rasterizer)
 
-	shadow_texture: ^d3d11.ITexture2D
+	dx.device->CreateBlendState(&{
+		AlphaToCoverageEnable = true,
+		RenderTarget = {
+			0 = {
+				SrcBlend              = .ONE,
+				DestBlend             = .ZERO,
+				BlendOp               = .ADD,
+				SrcBlendAlpha         = .ONE,
+				DestBlendAlpha        = .ZERO,
+				BlendOpAlpha          = .ADD,
+				RenderTargetWriteMask = u8(d3d11.COLOR_WRITE_ENABLE_ALL),
+			},
+		},
+	}, &dx.blend_state)
+
 	dx.device->CreateTexture2D(&{
 		Width      = SHADOW_RES,
 		Height     = SHADOW_RES,
@@ -145,17 +168,17 @@ dx_init :: proc() {
 		SampleDesc = {Count = 1},
 		Usage      = .DEFAULT,
 		BindFlags  = {.DEPTH_STENCIL, .SHADER_RESOURCE},
-	}, nil, &shadow_texture)
+	}, nil, &dx.shadow_texture)
 
-	dx.device->CreateDepthStencilView(shadow_texture, &{
+	dx.device->CreateDepthStencilView(dx.shadow_texture, &{
 		Format        = .D32_FLOAT,
 		ViewDimension = .TEXTURE2D,
 	}, &dx.shadow_dsv)
 
-	dx.device->CreateShaderResourceView(shadow_texture, &{
+	dx.device->CreateShaderResourceView(dx.shadow_texture, &{
 		Format        = .R32_FLOAT,
 		ViewDimension = .TEXTURE2D,
-		Texture2D     = {MostDetailedMip = 0, MipLevels = 1},
+		Texture2D     = {MipLevels = 1},
 	}, &dx.shadow_srv)
 
 	dx.device->CreateSamplerState(&{
@@ -196,6 +219,7 @@ dx_init :: proc() {
 	dx.ctx->PSSetSamplers(1, 1, &dx.shadow_sampler)
 	dx.ctx->VSSetConstantBuffers(0, 1, &dx.constant_buffer)
 	dx.ctx->PSSetConstantBuffers(0, 1, &dx.constant_buffer)
+	dx.ctx->OMSetBlendState(dx.blend_state, nil, 0xFFFFFFFF)
 	dx.default_white = create_texture(1, 1, {255, 255, 255, 255}, true)
 }
 
@@ -219,6 +243,7 @@ shadow_begin :: proc(center: Vec3) {
 	dx.constants.shadow_vp    = light_proj * light_view
 	dx.constants.shadow_texel = 1.0 / f32(SHADOW_RES)
 	dx.constants.view_proj    = dx.constants.shadow_vp
+	dx.constants.eye_pos      = {center.x, center.y, center.z, 1}
 
 	dx.ctx->RSSetState(dx.shadow_rasterizer)
 	dx.ctx->RSSetViewports(1, &d3d11.VIEWPORT{0, 0, f32(SHADOW_RES), f32(SHADOW_RES), 0, 1})
@@ -267,6 +292,37 @@ create_texture :: proc(width, height: u32, pixels: []u8, srgb := true) -> (tex: 
 	return
 }
 
+create_texture_bc7 :: proc(width, height: u32, data: []u8, srgb := true) -> (tex: Texture) {
+	subs: [16]d3d11.SUBRESOURCE_DATA
+	w, h, off, count := width, height, 0, u32(0)
+
+	for count < len(subs) {
+		pitch := (w + 3) / 4 * 16
+		size  := pitch * ((h + 3) / 4)
+		if off + int(size) > len(data) do break
+		subs[count] = {raw_data(data[off:]), pitch, size}
+		off += int(size)
+		count += 1
+		if w == 1 && h == 1 do break
+		w, h = max(w / 2, 1), max(h / 2, 1)
+	}
+
+	texture: ^d3d11.ITexture2D
+	dx.device->CreateTexture2D(&{
+		Width = width,
+		Height = height,
+		MipLevels = count,
+		ArraySize = 1,
+		Format = srgb ? .BC7_UNORM_SRGB : .BC7_UNORM,
+		SampleDesc = {Count = 1},
+		Usage = .IMMUTABLE,
+		BindFlags = {.SHADER_RESOURCE},
+	}, &subs[0], &texture)
+	dx.device->CreateShaderResourceView(texture, nil, &tex.view)
+	texture->Release()
+	return
+}
+
 create_mesh :: proc(vertices: []Vertex, indices: []u32) -> (m: Mesh) {
 	dx.device->CreateBuffer(&{
 		ByteWidth = u32(len(vertices) * size_of(Vertex)),
@@ -280,12 +336,13 @@ create_mesh :: proc(vertices: []Vertex, indices: []u32) -> (m: Mesh) {
 		BindFlags = {.INDEX_BUFFER},
 	}, &{pSysMem = raw_data(indices)}, &m.index_buffer)
 	m.index_count = u32(len(indices))
+	m.color = {1, 1, 1, 1}
 	return
 }
 
-draw_mesh :: proc(mesh: Mesh, material: Material) {
-	dx.constants.color = material.color
-	dx.constants.unlit = u32(material.unlit)
+draw_mesh :: proc(mesh: Mesh) {
+	dx.constants.color = mesh.color
+	dx.constants.unlit = u32(mesh.unlit)
 
 	mapped: d3d11.MAPPED_SUBRESOURCE
 	if dx.ctx->Map(dx.constant_buffer, 0, .WRITE_DISCARD, {}, &mapped) >= 0 {
@@ -293,7 +350,7 @@ draw_mesh :: proc(mesh: Mesh, material: Material) {
 		dx.ctx->Unmap(dx.constant_buffer, 0)
 	}
 
-	tex := material.texture.view != nil ? material.texture.view : dx.default_white.view
+	tex := mesh.texture.view != nil ? mesh.texture.view : dx.default_white.view
 	offset := u32(0)
 	stride := u32(size_of(Vertex))
 	vertex_buffer := mesh.vertex_buffer
@@ -303,7 +360,7 @@ draw_mesh :: proc(mesh: Mesh, material: Material) {
 	dx.ctx->DrawIndexed(mesh.index_count, 0, 0)
 }
 
-draw_immediate :: proc(vertices: []Vertex, indices: []u32, material := Material{color = {1, 1, 1, 1}}) {
+draw_immediate :: proc(vertices: []Vertex, indices: []u32, color := Vec4{1, 1, 1, 1}, texture := Texture{}, unlit := false) {
 	mapped: d3d11.MAPPED_SUBRESOURCE
 	if dx.ctx->Map(dx.immediate_mesh.vertex_buffer, 0, .WRITE_DISCARD, {}, &mapped) >= 0 {
 		copy((cast([^]Vertex)mapped.pData)[:len(vertices)], vertices)
@@ -314,7 +371,10 @@ draw_immediate :: proc(vertices: []Vertex, indices: []u32, material := Material{
 		dx.ctx->Unmap(dx.immediate_mesh.index_buffer, 0)
 	}
 	dx.immediate_mesh.index_count = u32(len(indices))
-	draw_mesh(dx.immediate_mesh, material)
+	dx.immediate_mesh.color = color
+	dx.immediate_mesh.texture = texture
+	dx.immediate_mesh.unlit = unlit
+	draw_mesh(dx.immediate_mesh)
 }
 
 recreate_swapchain :: proc(width, height: u32) {
@@ -325,7 +385,7 @@ recreate_swapchain :: proc(width, height: u32) {
 		dx.depth_stencil->Release()
 		dx.depth_texture->Release()
 		dx.backbuffer->Release()
-		dx.swapchain->ResizeBuffers(0, width, height, .UNKNOWN, {})
+		dx.swapchain->ResizeBuffers(0, width, height, .UNKNOWN, {.FRAME_LATENCY_WAITABLE_OBJECT})
 	}
 
 	dx.swapchain->GetBuffer(0, d3d11.ITexture2D_UUID, cast(^rawptr)&dx.backbuffer)
