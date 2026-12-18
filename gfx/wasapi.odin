@@ -8,9 +8,8 @@ SAMPLE_RATE :: 48000
 audio: struct {
 	audio_client:  ^wasapi.IAudioClient,
 	render_client: ^wasapi.IAudioRenderClient,
-	ring:          [SAMPLE_RATE * 5][2]f32,
+	ring:          [SAMPLE_RATE * 10][2]f32,
 	pos:           u32,
-	volume:        f32,
 	buffer_size:   u32,
 }
 
@@ -24,20 +23,17 @@ audio_init :: proc() {
 	enumerator->GetDefaultAudioEndpoint(.Render, .Console, &device)
 	device->Activate(wasapi.IID_IAudioClient, windows.CLSCTX_INPROC_SERVER, nil, cast(^rawptr)&audio.audio_client)
 
-	format := wasapi.WAVEFORMATEX{
+	audio.audio_client->Initialize(.SHARED, 0x88000000, 500000, 0, &{
 		wFormatTag      = .IEEE_FLOAT,
 		nChannels       = 2,
 		nSamplesPerSec  = SAMPLE_RATE,
 		nAvgBytesPerSec = 8 * SAMPLE_RATE,
 		nBlockAlign     = 8,
 		wBitsPerSample  = 32,
-	}
-
-	audio.audio_client->Initialize(.SHARED, 0x88000000, 500000, 0, &format, nil)
+	}, nil)
 	audio.audio_client->GetService(wasapi.IID_IAudioRenderClient, cast(^rawptr)&audio.render_client)
 	audio.audio_client->GetBufferSize(&audio.buffer_size)
 	audio.audio_client->Start()
-	audio.volume = 1.0
 }
 
 audio_play :: proc(sound: [][2]f32, volume: f32 = 1.0) {
@@ -59,7 +55,7 @@ audio_update :: proc() {
 
 	for i in 0 ..< n {
 		index := (audio.pos + i) % len(audio.ring)
-		buffer[i] = audio.ring[index] * audio.volume
+		buffer[i] = audio.ring[index]
 		audio.ring[index] = {0, 0}
 	}
 

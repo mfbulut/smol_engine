@@ -42,6 +42,7 @@ init :: proc(title: cstring16) {
 		lpfnWndProc   = window_proc,
 		hInstance     = hinstance,
 		hCursor       = windows.LoadCursorA(nil, windows.IDC_ARROW),
+		hIcon         = windows.LoadIconW(hinstance, cast(windows.LPCWSTR)windows.MAKEINTRESOURCEW(1)),
 		lpszClassName = "gfx_1337",
 	})
 
@@ -52,10 +53,6 @@ init :: proc(title: cstring16) {
 }
 
 poll :: proc() {
-	if dx.frame_waitable != nil {
-		windows.WaitForSingleObjectEx(dx.frame_waitable, 1000, true)
-	}
-	
 	// audio_update()
 	for &state in window.key_state do state -= {.Pressed, .Released}
 	window.mouse_delta  = {}

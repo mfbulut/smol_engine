@@ -1,6 +1,5 @@
 package gfx
 
-import "core:math"
 import "core:math/linalg"
 import "vendor:directx/dxgi"
 import "vendor:directx/d3d11"
@@ -22,22 +21,21 @@ Mesh :: struct {
 	vertex_buffer: ^d3d11.IBuffer,
 	index_buffer:  ^d3d11.IBuffer,
 	index_count:   u32,
-	color:         Vec4,
 	texture:       Texture,
 	unlit:         bool,
+	transparent:   bool,
 }
 
 Vertex :: struct {
 	pos:    Vec3,
 	normal: Vec3,
 	uv:     Vec2,
+	color:  Vec4,
 }
 
 Constants :: struct {
 	view_proj:    Mat4,
 	shadow_vp:    Mat4,
-	color:        Vec4,
-	eye_pos:      Vec4,
 	shadow_texel: f32,
 	unlit:        u32,
 	_pad:         [2]f32,
@@ -48,10 +46,7 @@ dx: struct {
 	ctx:                ^d3d11.IDeviceContext,
 
 	swapchain:          ^dxgi.ISwapChain,
-	frame_waitable:     dxgi.HANDLE,
-	backbuffer:         ^d3d11.ITexture2D,
-	msaa_color_texture: ^d3d11.ITexture2D,
-	msaa_render_target: ^d3d11.IRenderTargetView,
+	render_target:      ^d3d11.IRenderTargetView,
 	depth_texture:      ^d3d11.ITexture2D,
 	depth_stencil:      ^d3d11.IDepthStencilView,
 
@@ -78,13 +73,12 @@ dx_init :: proc() {
 	feature_level := d3d11.FEATURE_LEVEL._11_0
 	swap_chain_desc := dxgi.SWAP_CHAIN_DESC{
 		BufferDesc   = {Format = .R8G8B8A8_UNORM},
-		SampleDesc   = {Count = 1},
+		SampleDesc   = {Count = 4},
 		BufferUsage  = {.RENDER_TARGET_OUTPUT},
-		BufferCount  = 2,
+		BufferCount  = 1,
 		Windowed     = true,
 		OutputWindow = window.hwnd,
-		SwapEffect   = .FLIP_DISCARD,
-		Flags        = {.FRAME_LATENCY_WAITABLE_OBJECT},
+		SwapEffect   = .DISCARD,
 	}
 
 	d3d11.CreateDeviceAndSwapChain(
@@ -92,16 +86,9 @@ dx_init :: proc() {
 		&swap_chain_desc, &dx.swapchain, &dx.device, nil, &dx.ctx,
 	)
 
-	sc2: ^dxgi.ISwapChain2
-	if dx.swapchain->QueryInterface(dxgi.ISwapChain2_UUID, cast(^rawptr)&sc2) >= 0 {
-		sc2->SetMaximumFrameLatency(1)
-		dx.frame_waitable = sc2->GetFrameLatencyWaitableObject()
-		sc2->Release()
-	}
-
 	shader_source := #load("shader.hlsl")
 	vs_blob, ps_blob, err: ^d3d11.IBlob
-	flags := cast(u32)d3d_compiler.D3DCOMPILE_OPTIMIZATION_LEVEL3
+	flags := transmute(u32)d3d_compiler.D3DCOMPILE_OPTIMIZATION_LEVEL3
 	d3d_compiler.Compile(raw_data(shader_source), len(shader_source), "shader.hlsl", nil, nil, "vs_main", "vs_5_0", flags, 0, &vs_blob, &err)
 	if err != nil do panic(string(cstring(err->GetBufferPointer())))
 	d3d_compiler.Compile(raw_data(shader_source), len(shader_source), "shader.hlsl", nil, nil, "ps_main", "ps_5_0", flags, 0, &ps_blob, &err)
@@ -110,9 +97,10 @@ dx_init :: proc() {
 	dx.device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nil, &dx.pixel_shader)
 
 	input_elements := [?]d3d11.INPUT_ELEMENT_DESC{
-		{SemanticName = "POSITION", Format = .R32G32B32_FLOAT, AlignedByteOffset = u32(offset_of(Vertex, pos))},
-		{SemanticName = "NORMAL",   Format = .R32G32B32_FLOAT, AlignedByteOffset = u32(offset_of(Vertex, normal))},
-		{SemanticName = "TEXCOORD", Format = .R32G32_FLOAT,    AlignedByteOffset = u32(offset_of(Vertex, uv))},
+		{SemanticName = "POSITION", Format = .R32G32B32_FLOAT,    AlignedByteOffset = u32(offset_of(Vertex, pos))},
+		{SemanticName = "NORMAL",   Format = .R32G32B32_FLOAT,    AlignedByteOffset = u32(offset_of(Vertex, normal))},
+		{SemanticName = "TEXCOORD", Format = .R32G32_FLOAT,       AlignedByteOffset = u32(offset_of(Vertex, uv))},
+		{SemanticName = "COLOR",    Format = .R32G32B32A32_FLOAT, AlignedByteOffset = u32(offset_of(Vertex, color))},
 	}
 	dx.device->CreateInputLayout(raw_data(input_elements[:]), len(input_elements), vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), &dx.input_layout)
 
@@ -154,7 +142,7 @@ dx_init :: proc() {
 				SrcBlendAlpha         = .ONE,
 				DestBlendAlpha        = .ZERO,
 				BlendOpAlpha          = .ADD,
-				RenderTargetWriteMask = u8(d3d11.COLOR_WRITE_ENABLE_ALL),
+				RenderTargetWriteMask = 15,
 			},
 		},
 	}, &dx.blend_state)
@@ -211,7 +199,6 @@ dx_init :: proc() {
 		CPUAccessFlags = {.WRITE},
 	}, nil, &dx.immediate_mesh.index_buffer)
 
-	dx.ctx->RSSetState(dx.rasterizer_state)
 	dx.ctx->IASetInputLayout(dx.input_layout)
 	dx.ctx->IASetPrimitiveTopology(.TRIANGLELIST)
 	dx.ctx->VSSetShader(dx.vertex_shader, nil, 0)
@@ -223,6 +210,34 @@ dx_init :: proc() {
 	dx.default_white = create_texture(1, 1, {255, 255, 255, 255}, true)
 }
 
+recreate_swapchain :: proc(width, height: u32) {
+	if dx.render_target != nil {
+		dx.ctx->OMSetRenderTargets(0, nil, nil)
+		dx.render_target->Release()
+		dx.depth_stencil->Release()
+		dx.depth_texture->Release()
+		dx.swapchain->ResizeBuffers(0, width, height, .UNKNOWN, {})
+	}
+
+	backbuffer: ^d3d11.ITexture2D
+	dx.swapchain->GetBuffer(0, d3d11.ITexture2D_UUID, cast(^rawptr)&backbuffer)
+	dx.device->CreateRenderTargetView(backbuffer, nil, &dx.render_target)
+	backbuffer->Release()
+
+	dx.device->CreateTexture2D(&{
+		Width      = width,
+		Height     = height,
+		MipLevels  = 1,
+		ArraySize  = 1,
+		Format     = .D32_FLOAT,
+		SampleDesc = {Count = 4},
+		Usage      = .DEFAULT,
+		BindFlags  = {.DEPTH_STENCIL},
+	}, nil, &dx.depth_texture)
+
+	dx.device->CreateDepthStencilView(dx.depth_texture, nil, &dx.depth_stencil)
+}
+
 shadow_begin :: proc(center: Vec3) {
 	L := linalg.normalize(Vec3{0.5, 1.0, 0.35})
 	light_up := Vec3{0, 1, 0}
@@ -230,8 +245,8 @@ shadow_begin :: proc(center: Vec3) {
 	light_u := linalg.cross(light_s, -L)
 
 	texel_world := (2.0 * SHADOW_HALF_EXTENT) / f32(SHADOW_RES)
-	sx := math.floor(linalg.dot(center, light_s) / texel_world) * texel_world
-	sy := math.floor(linalg.dot(center, light_u) / texel_world) * texel_world
+	sx := linalg.floor(linalg.dot(center, light_s) / texel_world) * texel_world
+	sy := linalg.floor(linalg.dot(center, light_u) / texel_world) * texel_world
 	sz := linalg.dot(center, -L)
 	snapped := light_s * sx + light_u * sy - L * sz
 
@@ -243,7 +258,6 @@ shadow_begin :: proc(center: Vec3) {
 	dx.constants.shadow_vp    = light_proj * light_view
 	dx.constants.shadow_texel = 1.0 / f32(SHADOW_RES)
 	dx.constants.view_proj    = dx.constants.shadow_vp
-	dx.constants.eye_pos      = {center.x, center.y, center.z, 1}
 
 	dx.ctx->RSSetState(dx.shadow_rasterizer)
 	dx.ctx->RSSetViewports(1, &d3d11.VIEWPORT{0, 0, f32(SHADOW_RES), f32(SHADOW_RES), 0, 1})
@@ -253,22 +267,21 @@ shadow_begin :: proc(center: Vec3) {
 	dx.ctx->PSSetShader(nil, nil, 0)
 }
 
-gpu_begin :: proc() {
+mesh_begin :: proc() {
 	if window.resized && window.size.x > 0 && window.size.y > 0 {
 		recreate_swapchain(u32(window.size.x), u32(window.size.y))
 		window.resized = false
 	}
-	dx.ctx->ClearRenderTargetView(dx.msaa_render_target, &{})
+	dx.ctx->ClearRenderTargetView(dx.render_target, &{})
 	dx.ctx->ClearDepthStencilView(dx.depth_stencil, {.DEPTH}, 1.0, 0)
 	dx.ctx->RSSetState(dx.rasterizer_state)
 	dx.ctx->RSSetViewports(1, &d3d11.VIEWPORT{0, 0, f32(window.size.x), f32(window.size.y), 0, 1})
-	dx.ctx->OMSetRenderTargets(1, &dx.msaa_render_target, dx.depth_stencil)
+	dx.ctx->OMSetRenderTargets(1, &dx.render_target, dx.depth_stencil)
 	dx.ctx->PSSetShaderResources(1, 1, &dx.shadow_srv)
 	dx.ctx->PSSetShader(dx.pixel_shader, nil, 0)
 }
 
-gpu_end :: proc() {
-	dx.ctx->ResolveSubresource(dx.backbuffer, 0, dx.msaa_color_texture, 0, .R8G8B8A8_UNORM)
+present :: proc() {
 	dx.swapchain->Present(1, {})
 }
 
@@ -278,7 +291,7 @@ create_texture :: proc(width, height: u32, pixels: []u8, srgb := true) -> (tex: 
 		Width      = width,
 		Height     = height,
 		ArraySize  = 1,
-		Format     = srgb ? .R8G8B8A8_UNORM_SRGB : .R8G8B8A8_UNORM,
+		Format     = .R8G8B8A8_UNORM_SRGB if srgb else .R8G8B8A8_UNORM,
 		SampleDesc = {Count = 1},
 		Usage      = .DEFAULT,
 		BindFlags  = {.SHADER_RESOURCE, .RENDER_TARGET},
@@ -313,7 +326,7 @@ create_texture_bc7 :: proc(width, height: u32, data: []u8, srgb := true) -> (tex
 		Height = height,
 		MipLevels = count,
 		ArraySize = 1,
-		Format = srgb ? .BC7_UNORM_SRGB : .BC7_UNORM,
+		Format = .BC7_UNORM_SRGB if srgb else .BC7_UNORM,
 		SampleDesc = {Count = 1},
 		Usage = .IMMUTABLE,
 		BindFlags = {.SHADER_RESOURCE},
@@ -321,6 +334,11 @@ create_texture_bc7 :: proc(width, height: u32, data: []u8, srgb := true) -> (tex
 	dx.device->CreateShaderResourceView(texture, nil, &tex.view)
 	texture->Release()
 	return
+}
+
+destroy_texture :: proc(tex: ^Texture) {
+	if tex.view != nil do tex.view->Release()
+	tex^ = {}
 }
 
 create_mesh :: proc(vertices: []Vertex, indices: []u32) -> (m: Mesh) {
@@ -336,12 +354,16 @@ create_mesh :: proc(vertices: []Vertex, indices: []u32) -> (m: Mesh) {
 		BindFlags = {.INDEX_BUFFER},
 	}, &{pSysMem = raw_data(indices)}, &m.index_buffer)
 	m.index_count = u32(len(indices))
-	m.color = {1, 1, 1, 1}
 	return
 }
 
+destroy_mesh :: proc(m: ^Mesh) {
+	if m.vertex_buffer != nil do m.vertex_buffer->Release()
+	if m.index_buffer  != nil do m.index_buffer->Release()
+	m^ = {}
+}
+
 draw_mesh :: proc(mesh: Mesh) {
-	dx.constants.color = mesh.color
 	dx.constants.unlit = u32(mesh.unlit)
 
 	mapped: d3d11.MAPPED_SUBRESOURCE
@@ -360,7 +382,7 @@ draw_mesh :: proc(mesh: Mesh) {
 	dx.ctx->DrawIndexed(mesh.index_count, 0, 0)
 }
 
-draw_immediate :: proc(vertices: []Vertex, indices: []u32, color := Vec4{1, 1, 1, 1}, texture := Texture{}, unlit := false) {
+draw_immediate :: proc(vertices: []Vertex, indices: []u32, texture := Texture{}, unlit := false) {
 	mapped: d3d11.MAPPED_SUBRESOURCE
 	if dx.ctx->Map(dx.immediate_mesh.vertex_buffer, 0, .WRITE_DISCARD, {}, &mapped) >= 0 {
 		copy((cast([^]Vertex)mapped.pData)[:len(vertices)], vertices)
@@ -371,48 +393,78 @@ draw_immediate :: proc(vertices: []Vertex, indices: []u32, color := Vec4{1, 1, 1
 		dx.ctx->Unmap(dx.immediate_mesh.index_buffer, 0)
 	}
 	dx.immediate_mesh.index_count = u32(len(indices))
-	dx.immediate_mesh.color = color
 	dx.immediate_mesh.texture = texture
 	dx.immediate_mesh.unlit = unlit
 	draw_mesh(dx.immediate_mesh)
 }
 
-recreate_swapchain :: proc(width, height: u32) {
-	if dx.backbuffer != nil {
-		dx.ctx->OMSetRenderTargets(0, nil, nil)
-		dx.msaa_render_target->Release()
-		dx.msaa_color_texture->Release()
-		dx.depth_stencil->Release()
-		dx.depth_texture->Release()
-		dx.backbuffer->Release()
-		dx.swapchain->ResizeBuffers(0, width, height, .UNKNOWN, {.FRAME_LATENCY_WAITABLE_OBJECT})
+draw_text :: proc(text: string, x, y, size: f32, color := Vec4{1, 1, 1, 1}, centered := false) {
+	verts   := make([dynamic]Vertex, 0, len(text) * 80, context.temp_allocator)
+	indices := make([dynamic]u32, 0, len(text) * 120, context.temp_allocator)
+
+	start_x := x - (f32(len(text) * 6 - 1) * size * 0.5 if centered else 0)
+	cx, cy := start_x, y
+
+	for ch in text {
+		if ch == '\n' {
+			cx = start_x
+			cy += 8 * size
+			continue
+		}
+		if u32(ch) < len(FONT) {
+			for bits, row in FONT[ch] {
+				for col in 0 ..< 5 {
+					if bits & (1 << u32(4 - col)) == 0 do continue
+					x0, y0 := cx + f32(col) * size, cy + f32(row) * size
+					b := u32(len(verts))
+					append(&verts,
+						{pos = {x0,        y0,        0}, color = color},
+						{pos = {x0,        y0 + size, 0}, color = color},
+						{pos = {x0 + size, y0 + size, 0}, color = color},
+						{pos = {x0 + size, y0,        0}, color = color},
+					)
+					append(&indices, b, b + 1, b + 2, b, b + 2, b + 3)
+				}
+			}
+		}
+		cx += 6 * size
 	}
 
-	dx.swapchain->GetBuffer(0, d3d11.ITexture2D_UUID, cast(^rawptr)&dx.backbuffer)
+	draw_immediate(verts[:], indices[:], unlit = true)
+}
 
-	dx.device->CreateTexture2D(&{
-		Width      = width,
-		Height     = height,
-		MipLevels  = 1,
-		ArraySize  = 1,
-		Format     = .R8G8B8A8_UNORM,
-		SampleDesc = {Count = 4},
-		Usage      = .DEFAULT,
-		BindFlags  = {.RENDER_TARGET},
-	}, nil, &dx.msaa_color_texture)
-
-	dx.device->CreateRenderTargetView(dx.msaa_color_texture, nil, &dx.msaa_render_target)
-
-	dx.device->CreateTexture2D(&{
-		Width      = width,
-		Height     = height,
-		MipLevels  = 1,
-		ArraySize  = 1,
-		Format     = .D32_FLOAT,
-		SampleDesc = {Count = 4},
-		Usage      = .DEFAULT,
-		BindFlags  = {.DEPTH_STENCIL},
-	}, nil, &dx.depth_texture)
-
-	dx.device->CreateDepthStencilView(dx.depth_texture, nil, &dx.depth_stencil)
+@(rodata)
+FONT := [128][7]u8{
+	'!' = {0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04}, '"' = {0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00}, '#' = {0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A},
+	'$' = {0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04}, '%' = {0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03}, '&' = {0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D},
+	'\''= {0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00}, '(' = {0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02}, ')' = {0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08},
+	'*' = {0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00}, '+' = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00}, ',' = {0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08},
+	'-' = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00}, '.' = {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}, '/' = {0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10},
+	'0' = {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, '1' = {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, '2' = {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F},
+	'3' = {0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E}, '4' = {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, '5' = {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+	'6' = {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, '7' = {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, '8' = {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+	'9' = {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, ':' = {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00}, ';' = {0x00, 0x00, 0x04, 0x00, 0x04, 0x04, 0x08},
+	'<' = {0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02}, '=' = {0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00}, '>' = {0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08},
+	'?' = {0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04}, '@' = {0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E}, 'A' = {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+	'B' = {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}, 'C' = {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}, 'D' = {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E},
+	'E' = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, 'F' = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}, 'G' = {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F},
+	'H' = {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, 'I' = {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, 'J' = {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C},
+	'K' = {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}, 'L' = {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}, 'M' = {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11},
+	'N' = {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, 'O' = {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, 'P' = {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},
+	'Q' = {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}, 'R' = {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, 'S' = {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},
+	'T' = {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, 'U' = {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, 'V' = {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04},
+	'W' = {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}, 'X' = {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, 'Y' = {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04},
+	'Z' = {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}, '[' = {0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E}, '\\'= {0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01},
+	']' = {0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E}, '^' = {0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00}, '_' = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F},
+	'`' = {0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00}, 'a' = {0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F}, 'b' = {0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E},
+	'c' = {0x00, 0x00, 0x0E, 0x11, 0x10, 0x11, 0x0E}, 'd' = {0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F}, 'e' = {0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E},
+	'f' = {0x06, 0x08, 0x08, 0x1C, 0x08, 0x08, 0x08}, 'g' = {0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E}, 'h' = {0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11},
+	'i' = {0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E}, 'j' = {0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C}, 'k' = {0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12},
+	'l' = {0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, 'm' = {0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11}, 'n' = {0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11},
+	'o' = {0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E}, 'p' = {0x00, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10}, 'q' = {0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x01},
+	'r' = {0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10}, 's' = {0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E}, 't' = {0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06},
+	'u' = {0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D}, 'v' = {0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04}, 'w' = {0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A},
+	'x' = {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11}, 'y' = {0x00, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x0E}, 'z' = {0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F},
+	'{' = {0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02}, '|' = {0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, '}' = {0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08},
+	'~' = {0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00},
 }
